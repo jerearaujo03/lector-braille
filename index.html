@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Braille Reader - Grade 2 (English)</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#111;color:#f2f2f2;min-height:100vh}
+header{padding:12px 16px;font-weight:600;font-size:18px}
+#wrap{position:relative;background:#000}
+video,#overlay{width:100%;display:block}
+#overlay{position:absolute;inset:0;height:100%;pointer-events:none}
+.panel{padding:14px 16px 40px}
+#out{font-size:26px;line-height:1.4;min-height:90px;background:#1c1c1c;border-radius:12px;padding:12px;white-space:pre-wrap;word-break:break-word}
+#uni{font-size:28px;letter-spacing:4px;color:#8fd3ff;margin-top:8px;min-height:36px;word-break:break-all}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+button{flex:1;min-width:120px;padding:14px;font-size:17px;border:0;border-radius:12px;background:#2d6cdf;color:#fff}
+button.sec{background:#333}
+label{display:block;margin-top:14px;font-size:15px;opacity:.85}
+input[type=range]{width:100%}
+input[type=text]{width:100%;padding:12px;font-size:17px;border-radius:10px;border:1px solid #444;background:#1c1c1c;color:#fff;margin-top:6px}
+small{opacity:.7;display:block;margin-top:10px;line-height:1.4}
+</style>
+</head>
+<body>
+<header>Braille Reader · Grade 2 (English)</header>
+<div id="wrap">
+  <video id="cam" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</div>
+<div class="panel">
+  <div class="row">
+    <button id="startBtn">Start camera</button>
+    <button id="pauseBtn" class="sec">Pause</button>
+    <button id="speakBtn" class="sec">Read aloud</button>
+    <button id="copyBtn" class="sec">Copy</button>
+  </div>
+  <label>Detection sensitivity: <span id="sensVal">6</span></label>
+  <input id="sens" type="range" min="2" max="20" value="6">
+  <div id="out" aria-live="polite">Point the camera at a line of braille in good light.</div>
+  <div id="uni"></div>
+  <label for="manual">Test without camera: cells separated by spaces (digits = dots, "_" = empty cell)</label>
+  <input id="manual" type="text" placeholder="156 24 2456">
+  <small id="status">Camera is off.</small>
+  <small>Supports: letters, numbers, capital sign (6), number sign (3456), letter sign (56), basic punctuation, whole-word signs and the most common Grade 2 contractions. It does not implement every rule of the code, so long texts may contain errors.</small>
+</div>
+<canvas id="work" style="display:none"></canvas>
+<script>
+// ---------- Tables (English Braille, Grade 2) ----------
+// Grade 1 letters, as dot patterns (digits = dot numbers)
+const LETTERS = {a:"1",b:"12",c:"14",d:"145",e:"15",f:"124",g:"1245",h:"125",i:"24",j:"245",k:"13",l:"123",m:"134",n:"1345",o:"135",p:"1234",q:"12345",r:"1235",s:"234",t:"2345",u:"136",v:"1236",w:"2456",x:"1346",y:"13456",z:"1356"};
+const CELL_TO_LETTER = {};
+for (const [k, v] of Object.entries(LETTERS)) CELL_TO_LETTER[v] = k;
+
+// Part-word contractions (used inside words)
+const GROUP = {"16":"ch","126":"gh","146":"sh","1456":"th","156":"wh","1246":"ed","12456":"er","1256":"ou","246":"ow","34":"st","345":"ar","346":"ing","35":"in","2346":"the","12346":"and","123456":"for","12356":"of","23456":"with"};
+
+// Whole-word contractions (used only when standing alone)
+const WORD = {"12":"but","14":"can","145":"do","15":"every","124":"from","1245":"go","125":"have","245":"just","13":"knowledge","123":"like","134":"more","1345":"not","1234":"people","12345":"quite","1235":"rather","234":"so","2345":"that","136":"us","1236":"very","1346":"it","13456":"you","1356":"as","16":"child","146":"shall","1456":"this","156":"which","1256":"out","34":"still","23":"be","35":"in","12346":"and","123456":"for","12356":"of","2346":"the","23456":"with"};
+
+// Punctuation cells
+const PUNCT = {"2":",","256":".","236":"?","235":"!","36":"-","3":"'","25":":"};
+
+// Indicators
+const CAP = "6";      // capital letter follows
+const NUMSIGN = "3456"; // digits follow (a-j = 1-0)
+const LETSIGN = "56";  // next cell is a plain letter
+
+// ---------- Translator ----------
+// cells: array of dot strings such as "156"; "" marks an empty cell (space).
+function translateCells(cells) {
+  const out = [];
+  let buf = [];
+  let num = false, cap = false, lit = false;
+
+  const flush = () => {
+    if (!buf.length) return;
+    // A single cell standing alone can be a whole-word contraction
+    if (buf.length === 1 && !buf[0].cap && !buf[0].lit && !buf[0].num && WORD[buf[0].c]) {
+      out.push(WORD[buf[0].c]);
+      buf = [];
+      return;
+    }
+    for (const it of buf) {
+      let s;
+      const L = CELL_TO_LETTER[it.c];
+      if (it.num && L && "abcdefghij".includes(L)) {
+        s = String(("abcdefghij".indexOf(L) + 1) % 10);
+      } else if (!it.lit && GROUP[it.c]) {
+        s = GROUP[it.c];
+      } else {
+        s = L || "?";
+      }
+      if (it.cap) s = s[0].toUpperCase() + s.slice(1);
+      out.push(s);
+    }
+    buf = [];
+  };
+
+  for (const c of cells) {
+    if (c === "") {
+      flush();
+      if (out.length && out[out.length - 1] !== " ") out.push(" ");
+      num = false;
+      lit = false;
+      continue;
+    }
+    if (c === CAP) { cap = true; continue; }
+    if (c === NUMSIGN) { flush(); num = true; continue; }
+    if (c === LETSIGN) { lit = true; continue; }
+    if (PUNCT[c]) { flush(); out.push(PUNCT[c]); continue; }
+    buf.push({ c, cap, lit, num });
+    cap = false;
+    lit = false;
+  }
+  flush();
+  return out.join("").replace(/ +/g, " ").trim();
+}
+
+// Unicode braille characters for display
+function toUnicode(cells) {
+  const bit = {"1":1,"2":2,"3":4,"4":8,"5":16,"6":32};
+  return cells.map(c => {
+    if (c === "") return " ";
+    let v = 0;
+    for (const d of c) v += bit[d] || 0;
+    return String.fromCodePoint(0x2800 + v);
+  }).join("");
+}
+
+// ---------- Dot detection ----------
+// Separable box blur with running sums (fast on phones)
+function boxBlur(src, w, h, r) {
+  const tmp = new Float32Array(w * h), dst = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    let acc = 0;
+    const row = y * w;
+    for (let x = -r; x <= r; x++) acc += src[row + Math.min(w - 1, Math.max(0, x))];
+    for (let x = 0; x < w; x++) {
+      tmp[row + x] = acc / (2 * r + 1);
+      acc += src[row + Math.min(w - 1, x + r + 1)] - src[row + Math.max(0, x - r)];
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let acc = 0;
+    for (let y = -r; y <= r; y++) acc += tmp[Math.min(h - 1, Math.max(0, y)) * w + x];
+    for (let y = 0; y < h; y++) {
+      dst[y * w + x] = acc / (2 * r + 1);
+      acc += tmp[Math.min(h - 1, y + r + 1) * w + x] - tmp[Math.max(0, y - r) * w + x];
+    }
+  }
+  return dst;
+}
+
+// Finds bright blobs (raised dots) by comparing each pixel with its surroundings
+function detectDots(data, w, h, sens) {
+  const n = w * h, g = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const k = i * 4;
+    g[i] = 0.299 * data[k] + 0.587 * data[k + 1] + 0.114 * data[k + 2];
+  }
+  const small = boxBlur(g, w, h, 1), big = boxBlur(g, w, h, 8);
+  const mask = new Uint8Array(n);
+  for (let i = 0; i < n; i++) mask[i] = (small[i] - big[i] > sens) ? 1 : 0;
+
+  // Connected components (flood fill)
+  const label = new Int32Array(n).fill(-1), stack = new Int32Array(n), comps = [];
+  for (let i = 0; i < n; i++) {
+    if (!mask[i] || label[i] >= 0) continue;
+    const id = comps.length;
+    let sp = 0;
+    stack[sp++] = i;
+    label[i] = id;
+    let area = 0, sx = 0, sy = 0;
+    while (sp) {
+      const p = stack[--sp];
+      area++;
+      const x = p % w, y = (p - x) / w;
+      sx += x; sy += y;
+      const nb = [];
+      if (x > 0) nb.push(p - 1);
+      if (x < w - 1) nb.push(p + 1);
+      if (y > 0) nb.push(p - w);
+      if (y < h - 1) nb.push(p + w);
+      for (const q of nb) {
+        if (mask[q] && label[q] < 0) { label[q] = id; stack[sp++] = q; }
+      }
+    }
+    comps.push({ area, x: sx / area, y: sy / area });
+  }
+  if (!comps.length) return [];
+
+  // Keep blobs whose size is close to the typical dot size
+  const areas = comps.map(c => c.area).sort((a, b) => a - b);
+  const med = areas[Math.floor(areas.length / 2)];
+  return comps.filter(c => c.area >= 4 && c.area >= med * 0.4 && c.area <= med * 2.5);
+}
+
+// ---------- Grouping dots into cells ----------
+// Converts detected dots into cell strings, in reading order
+function decodeDots(dots) {
+  if (dots.length < 2) return [];
+
+  // Typical distance between neighbouring dots inside one cell
+  const nn = dots.map((a, i) => {
+    let b = Infinity;
+    for (let j = 0; j < dots.length; j++) {
+      if (j !== i) {
+        const d = Math.hypot(a.x - dots[j].x, a.y - dots[j].y);
+        if (d < b) b = d;
+      }
+    }
+    return b;
+  }).sort((a, b) => a - b);
+  const p = nn[Math.floor(nn.length / 2)];
+  if (!(p > 3)) return [];
+
+  // Split into text lines by vertical gaps
+  const ys = [...dots].sort((a, b) => a.y - b.y);
+  const lines = [];
+  let cur = [ys[0]];
+  for (let i = 1; i < ys.length; i++) {
+    if (ys[i].y - ys[i - 1].y > 2.1 * p) { lines.push(cur); cur = []; }
+    cur.push(ys[i]);
+  }
+  lines.push(cur);
+
+  const out = [];
+  lines.forEach((L, li) => {
+    if (li > 0) out.push("");
+    const top = Math.min(...L.map(d => d.y));
+
+    // Cluster x positions into columns
+    const xs = [...L].sort((a, b) => a.x - b.x);
+    const cols = [];
+    for (const d of xs) {
+      const c = cols[cols.length - 1];
+      if (c && d.x - c.max < 0.4 * p) {
+        c.items.push(d);
+        c.max = d.x;
+        c.x = c.items.reduce((s, q) => s + q.x, 0) / c.items.length;
+      } else {
+        cols.push({ x: d.x, max: d.x, items: [d] });
+      }
+    }
+
+    // Group columns into cells: columns inside a cell are about 1 p apart,
+    // columns of neighbouring cells are about 1.65 p apart
+    const cells = [];
+    for (const col of cols) {
+      const c = cells[cells.length - 1];
+      if (c && col.x - c.cols[c.cols.length - 1].x <= 1.3 * p) c.cols.push(col);
+      else cells.push({ cols: [col] });
+    }
+
+    // Read dots of each cell (row 0..2 and left/right side)
+    cells.forEach((c, ci) => {
+      if (c.cols.length === 1) {
+        // Single-column cell: decide its side from the neighbouring cell
+        const X = c.cols[0].x, prev = cells[ci - 1], next = cells[ci + 1];
+        let side = "L";
+        if (prev) {
+          const P = prev.cols[prev.cols.length - 1].x;
+          side = (X - P) > 2.15 * p ? "R" : "L";
+        } else if (next) {
+          const N = next.cols[0].x;
+          side = (N - X) < 2.15 * p ? "R" : "L";
+        }
+        c.side1 = side;
+      }
+      const items = [];
+      c.cols.forEach((col, idx) => {
+        const s = c.cols.length === 2 ? (idx === 0 ? "L" : "R") : c.side1;
+        for (const d of col.items) {
+          const row = Math.round((d.y - top) / p);
+          if (row < 0 || row > 2) continue;
+          items.push(s === "L" ? [1, 2, 3][row] : [4, 5, 6][row]);
+        }
+      });
+      c.cell = [...new Set(items)].sort((a, b) => a - b).join("");
+      c.x = c.cols[0].x;
+    });
+
+    // Insert empty cells where the gap between cells is larger than one cell
+    cells.forEach((c, ci) => {
+      if (ci > 0) {
+        const blanks = Math.round((c.x - cells[ci - 1].x) / (2.65 * p)) - 1;
+        for (let b = 0; b < blanks; b++) out.push("");
+      }
+      if (c.cell) out.push(c.cell);
+    });
+  });
+  return out;
+}
+
+// ---------- Camera and loop ----------
+const video = document.getElementById("cam");
+const work = document.getElementById("work");
+const ov = document.getElementById("overlay");
+const wctx = work.getContext("2d", { willReadFrequently: true });
+const octx = ov.getContext("2d");
+const outEl = document.getElementById("out");
+const uniEl = document.getElementById("uni");
+const statusEl = document.getElementById("status");
+const sensEl = document.getElementById("sens");
+const sensVal = document.getElementById("sensVal");
+let running = false, lastTick = 0, history = [], currentText = "", stream = null;
+const W = 480; // analysis width in pixels
+
+sensEl.oninput = () => sensVal.textContent = sensEl.value;
+
+function show(text, cells) {
+  currentText = text;
+  outEl.textContent = text || "(no braille detected yet)";
+  uniEl.textContent = toUnicode(cells || []);
+}
+
+function drawOverlay(dots) {
+  octx.clearRect(0, 0, ov.width, ov.height);
+  octx.strokeStyle = "#00e5ff";
+  octx.lineWidth = 2;
+  for (const d of dots) {
+    octx.beginPath();
+    octx.arc(d.x, d.y, Math.max(3, Math.sqrt(d.area)), 0, Math.PI * 2);
+    octx.stroke();
+  }
+}
+
+function processFrame() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw) return;
+  const w = W, h = Math.round(vh * W / vw);
+  if (work.width !== w || work.height !== h) { work.width = w; work.height = h; }
+  wctx.drawImage(video, 0, 0, w, h);
+  const img = wctx.getImageData(0, 0, w, h);
+  const dots = detectDots(img.data, w, h, +sensEl.value);
+  if (ov.width !== w || ov.height !== h) { ov.width = w; ov.height = h; }
+  drawOverlay(dots);
+  const cells = decodeDots(dots);
+  const text = translateCells(cells);
+  // Keep the most frequent result of the last 5 frames to avoid flicker
+  history.push(text);
+  if (history.length > 5) history.shift();
+  const counts = {};
+  for (const t of history) counts[t] = (counts[t] || 0) + 1;
+  const best = Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0];
+  show(best, cells);
+}
+
+function tick(now) {
+  if (!running) return;
+  if (now - lastTick > 350 && video.readyState >= 2) {
+    lastTick = now;
+    try { processFrame(); }
+    catch (e) { statusEl.textContent = "Processing error: " + e.message; }
+  }
+  requestAnimationFrame(tick);
+}
+
+document.getElementById("startBtn").onclick = async () => {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    running = true;
+    history = [];
+    requestAnimationFrame(tick);
+    statusEl.textContent = "Camera is on. Keep the braille flat and well lit.";
+  } catch (e) {
+    statusEl.textContent = "Could not open the camera: " + e.message;
+  }
+};
+
+document.getElementById("pauseBtn").onclick = () => {
+  running = false;
+  statusEl.textContent = "Paused.";
+};
+
+document.getElementById("speakBtn").onclick = () => {
+  if (!currentText || !("speechSynthesis" in window)) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(currentText);
+  u.lang = "en-US";
+  speechSynthesis.speak(u);
+};
+
+document.getElementById("copyBtn").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(currentText);
+    statusEl.textContent = "Text copied.";
+  } catch (e) {
+    statusEl.textContent = "Could not copy. Select the text manually.";
+  }
+};
+
+// Test mode without camera
+const manual = document.getElementById("manual");
+manual.addEventListener("input", () => {
+  const cells = manual.value.trim() === "" ? [] :
+    manual.value.trim().split(/\s+/).map(t => t === "_" ? "" : t.split("").sort().join(""));
+  show(translateCells(cells), cells);
+});
+</script>
+</body>
+</html>
